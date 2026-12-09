@@ -34,9 +34,10 @@ use crate::{
             INCOMPATIBLE_MUTABLE_OVERRIDE, INCOMPATIBLE_PROPERTY_OVERRIDE, INVALID_ASSIGNMENT,
             INVALID_DATACLASS_POST_INIT, INVALID_EXPLICIT_OVERRIDE, INVALID_NAMED_TUPLE,
             INVALID_NAMED_TUPLE_OVERRIDE, LOST_KEYWORD_FOR_REGULAR_PARAMETER,
-            MISSING_OVERRIDE_DECORATOR, OVERRIDE_OF_FINAL_METHOD, OVERRIDE_OF_FINAL_VARIABLE,
-            report_incompatible_base_method, report_incompatible_method_override,
-            report_overridden_final_method, report_overridden_final_variable,
+            MISMATCHED_POST_INIT_PARAMETER_ORDER, MISSING_OVERRIDE_DECORATOR,
+            OVERRIDE_OF_FINAL_METHOD, OVERRIDE_OF_FINAL_VARIABLE, report_incompatible_base_method,
+            report_incompatible_method_override, report_overridden_final_method,
+            report_overridden_final_variable,
         },
         enums::{EnumMetadata, enum_metadata, is_enum_class_by_inheritance},
         function::{FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral},
@@ -54,7 +55,7 @@ use ty_python_core::{
     place_table,
     scope::ScopeId,
     semantic_index,
-    symbol::ScopedSymbolId,
+    symbol::{ScopedSymbolId, Symbol},
     use_def_map,
 };
 
@@ -983,10 +984,11 @@ fn check_class_declaration<'db>(
         }
         Some(policy @ CodeGeneratorKind::DataclassLike(_)) => {
             if member.name == "__post_init__" && !subclass_instance_member.place.is_undefined() {
-                check_post_init_signature(
+                check_post_init(
                     context,
                     configuration,
                     class,
+                    class_scope,
                     member,
                     *first_reachable_definition,
                     policy,
@@ -2066,6 +2068,7 @@ bitflags! {
         const MISSING_OVERRIDE_DECORATOR = 1 << 9;
         const LISKOV_PROPERTIES = 1 << 10;
         const LISKOV_MUTABLE = 1 << 11;
+        const MISMATCHED_POST_INIT_PARAMETER_ORDER = 1 << 12;
     }
 }
 
@@ -2107,6 +2110,9 @@ impl From<&InferContext<'_, '_>> for OverrideRulesConfig {
         }
         if rule_selection.is_enabled(LintId::of(&INVALID_DATACLASS_POST_INIT)) {
             config |= OverrideRulesConfig::INVALID_DATACLASS_POST_INIT;
+        }
+        if rule_selection.is_enabled(LintId::of(&MISMATCHED_POST_INIT_PARAMETER_ORDER)) {
+            config |= OverrideRulesConfig::MISMATCHED_POST_INIT_PARAMETER_ORDER;
         }
         if rule_selection.is_enabled(LintId::of(&OVERRIDE_OF_FINAL_VARIABLE)) {
             config |= OverrideRulesConfig::FINAL_VARIABLE_OVERRIDDEN;
@@ -2162,6 +2168,10 @@ impl OverrideRulesConfig {
 
     const fn check_invalid_dataclass_post_init(self) -> bool {
         self.contains(OverrideRulesConfig::INVALID_DATACLASS_POST_INIT)
+    }
+
+    const fn check_mismatched_post_init_parameter_order(self) -> bool {
+        self.contains(OverrideRulesConfig::MISMATCHED_POST_INIT_PARAMETER_ORDER)
     }
 
     const fn check_final_variable_overridden(self) -> bool {
@@ -2335,28 +2345,35 @@ fn overriding_definition<'db>(
     }
 }
 
-fn check_post_init_signature<'db>(
+/// Checks a dataclass's `__post_init__` method against the `InitVar` fields that the generated
+/// `__init__` method passes to it.
+fn check_post_init<'db>(
     context: &InferContext<'db, '_>,
     configuration: OverrideRulesConfig,
     class: ClassType<'db>,
+    class_scope: ScopeId<'db>,
     member: &Member<'db>,
     definition: Definition<'db>,
     policy: CodeGeneratorKind<'db>,
 ) {
     let db = context.db();
 
-    if !configuration.check_invalid_dataclass_post_init() {
+    let check_signature = configuration.check_invalid_dataclass_post_init();
+    let check_parameter_order = configuration.check_mismatched_post_init_parameter_order();
+    if !check_signature && !check_parameter_order {
         return;
     }
     let Some((static_class, spec)) = class.static_class_literal_and_specialization(db) else {
         return;
     };
-    let env = &context.program_environment();
 
-    let init_var_parameters = static_class
+    // The generated `__init__` method passes every `InitVar` field to `__post_init__` as a
+    // positional argument, in field declaration order. This includes keyword-only fields and
+    // fields inherited from dataclass bases.
+    let init_var_fields: Vec<(&Name, Type<'db>)> = static_class
         .fields(db, spec, policy)
-        .values()
-        .filter(|field| {
+        .iter()
+        .filter(|(_, field)| {
             matches!(
                 field.kind,
                 FieldKind::Dataclass {
@@ -2365,7 +2382,40 @@ fn check_post_init_signature<'db>(
                 }
             )
         })
-        .map(|field| Parameter::positional_only(None).with_annotated_type(field.declared_ty));
+        .map(|(name, field)| (name, field.declared_ty))
+        .collect();
+
+    if check_signature {
+        check_post_init_signature(context, class, member, definition, &init_var_fields);
+    }
+    if check_parameter_order {
+        check_post_init_parameter_order(
+            context,
+            class,
+            static_class,
+            class_scope,
+            member,
+            policy,
+            &init_var_fields,
+        );
+    }
+}
+
+/// Reports a `__post_init__` method that cannot accept the `InitVar` fields as positional
+/// arguments, in field declaration order.
+fn check_post_init_signature<'db>(
+    context: &InferContext<'db, '_>,
+    class: ClassType<'db>,
+    member: &Member<'db>,
+    definition: Definition<'db>,
+    init_var_fields: &[(&Name, Type<'db>)],
+) {
+    let db = context.db();
+    let env = &context.program_environment();
+
+    let init_var_parameters = init_var_fields
+        .iter()
+        .map(|(_, ty)| Parameter::positional_only(None).with_annotated_type(*ty));
 
     let self_parameter =
         Parameter::positional_only(None).with_annotated_type(Type::instance(db, env, class));
@@ -2398,6 +2448,106 @@ fn check_post_init_signature<'db>(
         "A `__post_init__` method must accept a call where all `InitVar` fields are passed \
          as positional arguments",
     );
+}
+
+/// Reports `__post_init__` parameters that have the name of an `InitVar` field, but are in the
+/// position of a different `InitVar` field. For example:
+///
+/// ```python
+/// @dataclass
+/// class C:
+///     foo: InitVar[int]
+///     bar: InitVar[int]
+///
+///     # `bar` gets the value of `foo`, and `foo` gets the value of `bar`
+///     def __post_init__(self, bar: int, foo: int) -> None: ...
+/// ```
+fn check_post_init_parameter_order<'db>(
+    context: &InferContext<'db, '_>,
+    class: ClassType<'db>,
+    static_class: StaticClassLiteral<'db>,
+    class_scope: ScopeId<'db>,
+    member: &Member<'db>,
+    policy: CodeGeneratorKind<'db>,
+    init_var_fields: &[(&Name, Type<'db>)],
+) {
+    let db = context.db();
+
+    // If the dataclass doesn't generate an `__init__` method, we don't know how `__post_init__`
+    // is called. A dataclass never replaces an `__init__` method defined in the class body, even
+    // with `init=True`.
+    if !policy.synthesizes_constructor_signature_from_fields(db, static_class)
+        || place_table(db, class_scope)
+            .symbol_by_name("__init__")
+            .is_some_and(Symbol::is_bound)
+    {
+        return;
+    }
+
+    // If a decorator replaced the function with some other callable, the parameters in the
+    // source don't reliably tell us how the arguments are bound, so we skip the check.
+    let Type::FunctionLiteral(function) = member.ty else {
+        return;
+    };
+    if function.file(db) != context.file() {
+        return;
+    }
+    let implementation = overriding_definition(db, function);
+    let parameters = &implementation
+        .node(db, context.file(), context.module())
+        .parameters;
+    let bound_parameters = usize::from(implementation.has_implicit_receiver(db));
+
+    let misplaced: Vec<_> = parameters
+        .posonlyargs
+        .iter()
+        .chain(&parameters.args)
+        .skip(bound_parameters)
+        .zip(init_var_fields)
+        .filter(|(parameter, (received_field, _))| {
+            let name = parameter.name().as_str();
+            name != received_field.as_str()
+                && init_var_fields
+                    .iter()
+                    .any(|(field, _)| field.as_str() == name)
+        })
+        .collect();
+
+    let Some(((first_parameter, first_received_field), others)) = misplaced.split_first() else {
+        return;
+    };
+
+    let Some(builder) =
+        context.report_lint(&MISMATCHED_POST_INIT_PARAMETER_ORDER, *first_parameter)
+    else {
+        return;
+    };
+
+    let mut diagnostic = builder.into_diagnostic(format_args!(
+        "Mismatched `__post_init__` parameter order for dataclass `{}`",
+        class.name(db)
+    ));
+    diagnostic.set_primary_annotation_message(format_args!(
+        "Parameter `{}` receives the value of `InitVar` field `{}`",
+        first_parameter.name(),
+        first_received_field.0
+    ));
+    for (parameter, (received_field, _)) in others {
+        diagnostic.annotate(
+            Annotation::secondary(context.span(*parameter)).message(format_args!(
+                "Parameter `{}` receives the value of `InitVar` field `{received_field}`",
+                parameter.name()
+            )),
+        );
+    }
+    diagnostic.info(format_args!(
+        "`InitVar` fields are passed to `__post_init__` as positional arguments, in this order: {}",
+        init_var_fields
+            .iter()
+            .map(|(field, _)| format!("`{field}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
 }
 
 #[derive(Clone, Copy, Debug)]

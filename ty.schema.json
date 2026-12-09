@@ -1369,6 +1369,16 @@
             }
           ]
         },
+        "mismatched-post-init-parameter-order": {
+          "title": "detects dataclass `__post_init__` parameters named after a different `InitVar` field",
+          "description": "## What it does\n\nChecks for a parameter of a dataclass's `__post_init__` method that has the name of an `InitVar`\nfield, but is in the position of a different `InitVar` field.\n\n## Why is this bad?\n\nThe generated `__init__` method passes the `InitVar` fields to `__post_init__` as positional\narguments, in the order that the fields are declared. A parameter gets the value of the field at its\nposition, not the value of the field with its name. If two `InitVar` fields have the same type, the\nparameters can be in the wrong order without a type error, and each parameter silently gets the\nvalue of a different field.\n\nThis rule does not check a dataclass that does not generate an `__init__` method, because the\narguments that `__post_init__` gets are then unknown.\n\n## Example\n\n```python\nfrom dataclasses import InitVar, dataclass\n\n\n@dataclass\nclass Rectangle:\n    width: InitVar[int]\n    height: InitVar[int]\n\n    # `height` gets the value of `width`, and `width` gets the value of `height`:\n    #\n    # error: [mismatched-post-init-parameter-order]\n    def __post_init__(self, height: int, width: int) -> None: ...\n```\n\nUse this instead:\n\n```python\nfrom dataclasses import InitVar, dataclass\n\n\n@dataclass\nclass Rectangle:\n    width: InitVar[int]\n    height: InitVar[int]\n\n    def __post_init__(self, width: int, height: int) -> None: ...\n```\n\n## See also\n\n- `invalid-dataclass-post-init` reports a `__post_init__` method\n    that cannot accept the arguments that the generated `__init__` method passes to it.",
+          "default": "warn",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "mismatched-sentinel-name": {
           "title": "detects sentinel definitions whose declared name does not match the assigned variable",
           "description": "## What it does\n\nChecks for `builtins.sentinel` and `typing_extensions.Sentinel` definitions whose `name` argument\ndoes not match the variable they are assigned to. In class scope, the name can be unqualified or\ninclude the full enclosing class path.\n\n## Why is this bad?\n\nA mismatched name can be a typo and can make a sentinel's runtime representation confusing.\n\n## Default level\n\nThis rule is disabled by default because sentinel names are not required to match their assigned\nvariables, and sometimes the preferred `__repr__` for a sentinel may include non-identifier\ncharacters.\n\nEnable this rule to enforce consistent sentinel naming.\n\n## Examples\n\n```python\nfrom typing_extensions import Sentinel\n\nMISSING = Sentinel(\"OTHER\")  # error: [mismatched-sentinel-name]\n```\n\nUse a matching name instead:\n\n```python\nfrom typing_extensions import Sentinel\n\nMISSING = Sentinel(\"MISSING\")\n\n\nclass Container:\n    UNSET = Sentinel(\"Container.UNSET\")\n```\n\n## Fix safety\n\nThis rule's autofix is always marked as unsafe because the runtime name may intentionally differ\nfrom the variable name.",

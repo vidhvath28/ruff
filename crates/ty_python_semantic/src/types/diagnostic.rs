@@ -79,6 +79,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_DATACLASS_OVERRIDE);
     registry.register_lint(&INVALID_DATACLASS);
     registry.register_lint(&INVALID_DATACLASS_POST_INIT);
+    registry.register_lint(&MISMATCHED_POST_INIT_PARAMETER_ORDER);
     registry.register_lint(&CONFLICTING_DECLARATIONS);
     registry.register_lint(&CONFLICTING_METACLASS);
     registry.register_lint(&CYCLIC_CLASS_DEFINITION);
@@ -416,6 +417,15 @@ declare_lint! {
         summary: "detects incompatible dataclass `__post_init__` signatures",
         status: LintStatus::stable("0.0.105"),
         default_level: Level::Error,
+    }
+}
+
+declare_lint! {
+    #[doc = include_str!("../../resources/lint_docs/mismatched-post-init-parameter-order.md")]
+    pub(crate) static MISMATCHED_POST_INIT_PARAMETER_ORDER = {
+        summary: "detects dataclass `__post_init__` parameters named after a different `InitVar` field",
+        status: LintStatus::stable("1.3.1"),
+        default_level: Level::Warn,
     }
 }
 
